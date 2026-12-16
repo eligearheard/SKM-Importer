@@ -2,6 +2,7 @@ from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 import logging
 from pathlib import Path
+import re
 from typing import Any
 
 from openpyxl import load_workbook
@@ -76,6 +77,7 @@ def build_records(
         device_names: set[str] = set()
         cable_indexes: dict[str, int] = {}
         incoming_cables: dict[str, str] = {}
+        ats_groups: dict[str, dict[str, str]] = {}
         sheet = workbook["FIELD CABLEOCP"]
 
         riser_plug_rows: dict[str, list[int]] = defaultdict(list)
@@ -145,6 +147,10 @@ def build_records(
         for row_number, values in enumerate(sheet.iter_rows(min_row=6, values_only=True), start=6):
             source_type, source_label = _text(_cell(values, 1)), _text(_cell(values, 2))
             load_type, load_label = _text(_cell(values, 3)), _text(_cell(values, 4))
+            if source_type.upper() in {"ATS-E", "ATS-N", "ATS-L"}:
+                _register_ats_endpoint(ats_groups, source_type, source_label)
+            if load_type.upper() in {"ATS-E", "ATS-N", "ATS-L"}:
+                _register_ats_endpoint(ats_groups, load_type, load_label)
             if not any((source_type, source_label, load_type, load_label)):
                 continue
             source_bp_node = (
@@ -446,6 +452,7 @@ def build_records(
 
         for bus in buses.values():
             _append_record(records, "Bus", bus, logger=log, context="FIELD CABLEOCP bus aggregation")
+        _append_auto_transfer_switches(records, ats_groups, logger=log)
         for bus_name, (utility_name, voltage) in utilities.items():
             _append_record(
                 records,
@@ -689,7 +696,95 @@ def _endpoint_ref(
     return None
 
 
+def _ats_key(label: str) -> str:
+    cleaned = re.sub(r"(?i)^ATS(?:[- ]+)", "", label.strip())
+    return re.sub(r"[^A-Z0-9]", "", cleaned.upper())
+
+
+def _ats_endpoint_name(component_type: str, label: str) -> str:
+    label = label.strip()
+    if not label:
+        return ""
+    suffix = component_type.upper().rsplit("-", 1)[-1]
+    if suffix in {"N", "L"}:
+        if label.upper().startswith("ATS-"):
+            display_label = "ATS " + label[4:]
+        elif label.upper().startswith("ATS "):
+            display_label = label
+        else:
+            display_label = f"ATS {label}"
+    else:
+        if label.upper().startswith("ATS"):
+            display_label = label
+        else:
+            display_label = f"ATS {label}"
+    return f"{display_label} ({suffix})"
+
+
+def _register_ats_endpoint(
+    ats_groups: dict[str, dict[str, str]],
+    component_type: str,
+    label: str,
+) -> None:
+    if not label:
+        return
+    key = _ats_key(label)
+    if not key:
+        return
+    suffix = component_type.upper().rsplit("-", 1)[-1]
+    ats_groups.setdefault(key, {})[suffix] = _ats_endpoint_name(component_type, label)
+
+
+def _ats_base_name(endpoints: dict[str, str]) -> str:
+    preferred = next(
+        (
+            endpoints[suffix].rsplit(" (", 1)[0]
+            for suffix in ("N", "L", "E")
+            if suffix in endpoints
+        ),
+        "",
+    )
+    if preferred.upper().startswith("ATS-"):
+        preferred = "ATS " + preferred[4:]
+    return preferred
+
+
+def _append_auto_transfer_switches(
+    records: dict[str, list[tuple[str, ...]]],
+    ats_groups: dict[str, dict[str, str]],
+    logger: logging.Logger,
+) -> None:
+    for endpoints in ats_groups.values():
+        if not endpoints:
+            continue
+        component_name = _ats_base_name(endpoints)
+        if not component_name:
+            continue
+        emergency_bus = endpoints.get("E", "")
+        normal_bus = endpoints.get("N", "")
+        load_bus = endpoints.get("L", "")
+        _append_record(
+            records,
+            "Auto-Transfer Switch",
+            {
+                "ComponentName": component_name,
+                "ComponentType": "250",
+                "ConnectedComponent1": f"{emergency_bus}:1" if emergency_bus else "",
+                "ConnectedComponent2": f"{normal_bus}:1" if normal_bus else "",
+                "ConnectedComponent3": f"{load_bus}:1" if load_bus else "",
+                "Switch Position": "1",
+                "ConnectedBus": emergency_bus,
+                "ConnectedBus2": normal_bus,
+                "ConnectedBus3": load_bus,
+            },
+            logger=logger,
+            context="Auto-Transfer Switch aggregation",
+        )
+
+
 def _node_name(component_type: str, label: str) -> str:
+    if component_type.upper() in {"ATS-E", "ATS-N", "ATS-L"}:
+        return _ats_endpoint_name(component_type, label)
     return f"UTILITY {label}" if component_type == "UTILITY" else f"{component_type} {label}"
 
 

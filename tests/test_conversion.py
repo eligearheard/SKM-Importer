@@ -11,6 +11,40 @@ from skm_importer.rpt_schema import SECTION_FIELDS
 
 
 class WorkbookConversionTests(unittest.TestCase):
+    def test_maps_auto_transfer_switch_endpoints(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "SWBD", "GEN", "ATS-E", "ATS-EM-930B", 480, "VCBB", "NO", None, 2, 25, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        cable_sheet.append([2, "SWBD", "MAIN", "ATS-N", "ATS EM-930-B", 480, "VCBB", "NO", None, 2, 150, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        cable_sheet.append([3, "ATS-L", "ATS EM-930-B", "PNL", "LOAD", 480, "VCBB", "NO", None, 2, 100, "CU", "THHN", "Magnetic", "4-1/C+G"])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        ats = dict(zip(SECTION_FIELDS["Auto-Transfer Switch"], records["Auto-Transfer Switch"][0]))
+        bus_names = [
+            dict(zip(SECTION_FIELDS["Bus"], record))["ComponentName"]
+            for record in records["Bus"]
+        ]
+        self.assertEqual(warnings, ())
+        self.assertEqual(ats["ComponentName"], "ATS EM-930-B")
+        self.assertEqual(ats["ComponentType"], "250")
+        self.assertEqual(ats["Switch Position"], "1")
+        self.assertEqual(ats["ConnectedComponent1"], "ATS-EM-930B (E):1")
+        self.assertEqual(ats["ConnectedComponent2"], "ATS EM-930-B (N):1")
+        self.assertEqual(ats["ConnectedComponent3"], "ATS EM-930-B (L):1")
+        self.assertEqual(ats["ConnectedBus"], "ATS-EM-930B (E)")
+        self.assertEqual(ats["ConnectedBus2"], "ATS EM-930-B (N)")
+        self.assertEqual(ats["ConnectedBus3"], "ATS EM-930-B (L)")
+        self.assertIn("ATS-EM-930B (E)", bus_names)
+        self.assertIn("ATS EM-930-B (N)", bus_names)
+        self.assertIn("ATS EM-930-B (L)", bus_names)
+
     def test_maps_cable_to_expected_library_entry(self) -> None:
         workbook = Workbook()
         cable_sheet = workbook.active
