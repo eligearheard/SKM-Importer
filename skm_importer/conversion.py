@@ -666,11 +666,17 @@ def _generators(
         voltage = _decimal_value(_cell(values, 2))
         rated_size = _decimal_value(_cell(values, 3))
         rated_power_factor = _decimal_value(_cell(values, 4))
-        if voltage is None or voltage <= 0 or rated_size is None or rated_size <= 0:
+        if (
+            voltage is None
+            or voltage <= 0
+            or rated_size is None
+            or rated_size <= 0
+            or rated_power_factor is None
+        ):
             _warn(
                 warnings,
-                f"{context}: positive generator voltage and kVA rating are required; "
-                "record was skipped.",
+                f"{context}: positive generator voltage, kVA rating, and power "
+                "factor are required; record was skipped.",
                 logger,
             )
             continue

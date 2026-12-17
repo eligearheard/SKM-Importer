@@ -176,6 +176,25 @@ class WorkbookConversionTests(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("Service status, phase, connection, poles, and machine parameters", warnings[0])
 
+    def test_requires_power_factor_for_generator_record(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        generator_sheet = workbook.create_sheet("GENERATOR")
+        for _ in range(5):
+            generator_sheet.append([None] * 9)
+        generator_sheet.append([1, "GEN WOODRUFF GEN", 480, 2500, None, 3007, "SYNC", None, 1800])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        self.assertNotIn("Synchronous Generator", records)
+        self.assertTrue(any("voltage, kVA rating, and power factor are required" in warning for warning in warnings))
+
     def test_directly_connects_endpoints_when_no_cable_data_is_provided(self) -> None:
         workbook = Workbook()
         cable_sheet = workbook.active
