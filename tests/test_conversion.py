@@ -20,6 +20,9 @@ class WorkbookConversionTests(unittest.TestCase):
         cable_sheet.append([1, "SWBD", "GEN", "ATS-E", "ATS-EM-930B", 480, "VCBB", "NO", None, 2, 25, "CU", "THHN", "Magnetic", "4-1/C+G"])
         cable_sheet.append([2, "SWBD", "MAIN", "ATS-N", "ATS EM-930-B", 480, "VCBB", "NO", None, 2, 150, "CU", "THHN", "Magnetic", "4-1/C+G"])
         cable_sheet.append([3, "ATS-L", "ATS EM-930-B", "PNL", "LOAD", 480, "VCBB", "NO", None, 2, 100, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        cable_sheet.append([4, "SWBD", "GEN", "ATS-E", "SB-930-B-1", 480, "VCBB", "NO", None, 4, 25, "CU", "THHN", "Non-Magnetic", "4-1/C+G"])
+        cable_sheet.append([5, "SWBD", "MAIN", "ATS-N", "ATS-SB-930B-1", 480, "VCBB", "NO", None, 4, 150, "CU", "THHN", "Non-Magnetic", "4-1/C+G"])
+        cable_sheet.append([6, "ATS-L", "SB-930B-1", "SWBD", "LOAD", 480, "VCBB", "NO", None, 4, 100, "CU", "THHN", "Non-Magnetic", "4-1/C+G"])
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "survey.xlsx"
@@ -27,6 +30,13 @@ class WorkbookConversionTests(unittest.TestCase):
             records, warnings = build_records(path)
 
         ats = dict(zip(SECTION_FIELDS["Auto-Transfer Switch"], records["Auto-Transfer Switch"][0]))
+        ats_by_name = {
+            entry["ComponentName"]: entry
+            for entry in (
+                dict(zip(SECTION_FIELDS["Auto-Transfer Switch"], record))
+                for record in records["Auto-Transfer Switch"]
+            )
+        }
         cable_records = [
             dict(zip(SECTION_FIELDS["Cable"], record))
             for record in records["Cable"]
@@ -46,9 +56,16 @@ class WorkbookConversionTests(unittest.TestCase):
         self.assertEqual(ats["ConnectedBus"], "ATS-EM-930B (E)")
         self.assertEqual(ats["ConnectedBus2"], "ATS EM-930-B (N)")
         self.assertEqual(ats["ConnectedBus3"], "ATS EM-930-B (L)")
+        ats_sb = ats_by_name["ATS SB-930B-1"]
+        self.assertEqual(ats_sb["ConnectedComponent1"], "ATS-SB-930-B-1 (E):1")
+        self.assertEqual(ats_sb["ConnectedComponent2"], "ATS SB-930B-1 (N):1")
+        self.assertEqual(ats_sb["ConnectedComponent3"], "ATS SB-930B-1 (L):1")
         self.assertIn("ATS-EM-930B (E)", bus_names)
         self.assertIn("ATS EM-930-B (N)", bus_names)
         self.assertIn("ATS EM-930-B (L)", bus_names)
+        self.assertIn("ATS-SB-930-B-1 (E)", bus_names)
+        self.assertIn("ATS SB-930B-1 (N)", bus_names)
+        self.assertIn("ATS SB-930B-1 (L)", bus_names)
         self.assertEqual(
             cable_by_name["FEED ATS-E ATS-EM-930B"]["ConnectedComponent2"],
             "ATS-EM-930B (E):1",
@@ -112,6 +129,115 @@ class WorkbookConversionTests(unittest.TestCase):
         )
         self.assertEqual(cable_by_name["FEED DISC CAMLOCK"]["SystemNominalVoltage"], "208")
         self.assertEqual(bus_by_name["DISC CAMLOCK"]["SystemNominalVoltage"], "208")
+
+    def test_maps_generator_to_its_declared_bus_using_workbook_fields(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "GEN", "WOODRUFF GEN", "SWBD", "GENSB", 480, "VCBB", "NO", None, 2, 500, 35, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        generator_sheet = workbook.create_sheet("GENERATOR")
+        for _ in range(5):
+            generator_sheet.append([None] * 9)
+        generator_sheet.append([1, "GEN WOODRUFF GEN", 480, 2500, 0.8, 3007, "SYNC", None, 1800])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        generator = dict(
+            zip(
+                SECTION_FIELDS["Synchronous Generator"],
+                records["Synchronous Generator"][0],
+            )
+        )
+        buses = [
+            dict(zip(SECTION_FIELDS["Bus"], record))
+            for record in records["Bus"]
+        ]
+        bus_by_name = {record["ComponentName"]: record for record in buses}
+        cable = dict(zip(SECTION_FIELDS["Cable"], records["Cable"][0]))
+
+        self.assertEqual(generator["ComponentName"], "GEN WOODRUFF GEN")
+        self.assertEqual(generator["ComponentType"], "80")
+        self.assertEqual(generator["ConnectedComponent1"], "WOODRUFF GEN:1")
+        self.assertEqual(generator["SystemNominalVoltage"], "480.0")
+        self.assertEqual(generator["GeneratorType"], "0")
+        self.assertEqual(generator["RatedVoltage"], "480.0")
+        self.assertEqual(generator["RatedSize"], "2500.0")
+        self.assertEqual(generator["RatedUnits"], "0")
+        self.assertEqual(generator["Rated PF"], "0.8")
+        self.assertEqual(generator["InService"], "")
+        self.assertEqual(generator["ConnectionType"], "")
+        self.assertEqual(bus_by_name["WOODRUFF GEN"]["SystemNominalVoltage"], "480")
+        self.assertEqual(cable["ConnectedComponent1"], "WOODRUFF GEN:1")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Service status, phase, connection, poles, and machine parameters", warnings[0])
+
+    def test_directly_connects_endpoints_when_no_cable_data_is_provided(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "UTILITY", "WAC", "TRANS", "T1", 13800, "VCBB", "NO"])
+        cable_sheet.append([2, "UTILITY", "WAC2", "TRANS", "T2", 480, "VCBB", "NO", None, 2, 500, 40, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        transformer_sheet = workbook.create_sheet("XFMR")
+        for _ in range(5):
+            transformer_sheet.append([None] * 9)
+        transformer_sheet.append([1, "TRANS T1", 13800, 480, 2500, 7.3, None, "DELTA - WYE GND", None])
+        transformer_sheet.append([2, "TRANS T2", 480, 208, 75, 4.5, None, "DELTA - WYE GND", None])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        utilities = [
+            dict(zip(SECTION_FIELDS["Utility"], record))
+            for record in records["Utility"]
+        ]
+        transformers = [
+            dict(zip(SECTION_FIELDS["2-Winding Transformer"], record))
+            for record in records["2-Winding Transformer"]
+        ]
+        buses = [
+            dict(zip(SECTION_FIELDS["Bus"], record))
+            for record in records["Bus"]
+        ]
+        cables = [
+            dict(zip(SECTION_FIELDS["Cable"], record))
+            for record in records["Cable"]
+        ]
+        utility_by_name = {record["ComponentName"]: record for record in utilities}
+        transformer_by_name = {
+            record["ComponentName"]: record for record in transformers
+        }
+        bus_names = {record["ComponentName"] for record in buses}
+        cable_by_name = {record["ComponentName"]: record for record in cables}
+
+        self.assertEqual(warnings, ())
+        self.assertEqual(
+            utility_by_name["UTILITY-WAC"]["ConnectedComponent1"],
+            transformer_by_name["TRANS T1"]["ConnectedComponent1"],
+        )
+        self.assertEqual(
+            utility_by_name["UTILITY-WAC"]["ConnectedComponent1"],
+            "UTILITY WAC:1",
+        )
+        self.assertNotIn("FEED TRANS T1", cable_by_name)
+        self.assertNotIn("T1 PRIM BUS", bus_names)
+        self.assertIn("FEED TRANS T2", cable_by_name)
+        self.assertEqual(
+            cable_by_name["FEED TRANS T2"]["ConnectedComponent1"],
+            "UTILITY WAC2:1",
+        )
+        self.assertEqual(
+            cable_by_name["FEED TRANS T2"]["ConnectedComponent2"],
+            "T2 PRIM BUS:1",
+        )
 
     def test_logs_field_engineer_question_for_load_without_source(self) -> None:
         workbook = Workbook()

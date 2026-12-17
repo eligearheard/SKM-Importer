@@ -70,6 +70,7 @@ def build_records(
         log.info("Converting transformer survey rows")
         transformer_sides = _transformers(workbook, records, warnings, log)
         buses: dict[str, dict[str, str]] = {}
+        generator_buses = _generators(workbook, records, buses, warnings, log)
         log.info("Converting bus duct survey rows")
         bus_duct_data = _bus_ducts(workbook, buses, warnings, log)
         utilities: dict[str, tuple[str, str]] = {}
@@ -78,6 +79,7 @@ def build_records(
         cable_indexes: dict[str, int] = {}
         incoming_cables: dict[str, str] = {}
         ats_groups: dict[str, dict[str, str]] = {}
+        direct_connections: list[tuple[str, str, str]] = []
         sheet = workbook["FIELD CABLEOCP"]
 
         riser_plug_rows: dict[str, list[int]] = defaultdict(list)
@@ -167,6 +169,21 @@ def build_records(
                 bp_node_by_label[load_label.casefold()] = load_bp_node
                 bp_occurrence_by_label[load_label.casefold()] = bp_occurrence_by_row[row_number]
             row_context = f"FIELD CABLEOCP row {row_number}"
+            for component_type, label in (
+                (source_type, source_label),
+                (load_type, load_label),
+            ):
+                if (
+                    component_type.upper() == "GEN"
+                    and label
+                    and label not in generator_buses
+                ):
+                    _warn(
+                        warnings,
+                        f"{row_context}: GEN endpoint {label} has no exact match "
+                        "in the GENERATOR sheet; its feeder connects to a bus only.",
+                        log,
+                    )
             log.debug(
                 "%s inputs: %s",
                 row_context,
@@ -387,6 +404,14 @@ def build_records(
                 if component_type == "UTILITY":
                     utilities[bus_name] = (f"UTILITY-{label}", voltage)
 
+            if not has_protection and not _has_cable_information(values):
+                direct_connections.append((source_ref, load_ref, row_context))
+                log.info(
+                    "%s: no cable data supplied; connected source and load directly.",
+                    row_context,
+                )
+                continue
+
             cable_name = f"FEED {load_type} {load_label}"
             if cable_name in cable_names:
                 if source_type.upper() == "BP" or load_type.upper() == "BP":
@@ -529,6 +554,7 @@ def build_records(
                 logger=log,
                 context="UTILITY endpoint aggregation",
             )
+        _merge_direct_connections(records, direct_connections, warnings, log)
 
         log.info("Conversion completed; records by section: %s", {name: len(rows) for name, rows in records.items()})
         log.info("Conversion completed with %d warning(s)", len(warnings))
@@ -593,6 +619,120 @@ def _transformers(
             logger,
         )
     return sides
+
+
+def _generators(
+    workbook: Any,
+    records: dict[str, list[tuple[str, ...]]],
+    buses: dict[str, dict[str, str]],
+    warnings: list[str],
+    logger: logging.Logger,
+) -> set[str]:
+    if "GENERATOR" not in workbook.sheetnames:
+        logger.info("GENERATOR sheet not present; no generator records to convert")
+        return set()
+
+    generator_type_codes = {"SYNC": "0", "INDUCTION": "1", "SOLAR PV": "2"}
+    generator_buses: set[str] = set()
+    generator_names: set[str] = set()
+    for row_number, values in enumerate(
+        workbook["GENERATOR"].iter_rows(min_row=6, values_only=True),
+        start=6,
+    ):
+        component_name = _text(_cell(values, 1))
+        if not component_name:
+            continue
+        context = f"GENERATOR row {row_number}"
+        if component_name in generator_names:
+            _warn(
+                warnings,
+                f"{context}: duplicate generator ID {component_name}; record was skipped.",
+                logger,
+            )
+            continue
+        generator_names.add(component_name)
+
+        generator_type = _text(_cell(values, 6)).upper()
+        generator_type_code = generator_type_codes.get(generator_type)
+        if generator_type_code is None:
+            _warn(
+                warnings,
+                f"{context}: unsupported or missing generator type "
+                f"{generator_type or '<blank>'}; record was skipped.",
+                logger,
+            )
+            continue
+
+        voltage = _decimal_value(_cell(values, 2))
+        rated_size = _decimal_value(_cell(values, 3))
+        rated_power_factor = _decimal_value(_cell(values, 4))
+        if voltage is None or voltage <= 0 or rated_size is None or rated_size <= 0:
+            _warn(
+                warnings,
+                f"{context}: positive generator voltage and kVA rating are required; "
+                "record was skipped.",
+                logger,
+            )
+            continue
+        if rated_power_factor is not None and abs(rated_power_factor) > 1:
+            _warn(
+                warnings,
+                f"{context}: power factor must be between -1 and 1; record was skipped.",
+                logger,
+            )
+            continue
+
+        bus_name = (
+            component_name[4:].strip()
+            if component_name[:4].upper() == "GEN "
+            else component_name
+        )
+        generator_buses.add(bus_name)
+        bus = buses.setdefault(
+            bus_name,
+            {"ComponentName": bus_name, "ComponentType": "10"},
+        )
+        generator_voltage = _rpt_real(voltage)
+        bus_voltage = _text(_cell(values, 2))
+        if bus.get("SystemNominalVoltage") and (
+            bus["SystemNominalVoltage"] != bus_voltage
+        ):
+            _warn(
+                warnings,
+                f"{context}: bus {bus_name} has conflicting nominal voltage; "
+                f"kept {bus['SystemNominalVoltage']}.",
+                logger,
+            )
+        else:
+            bus["SystemNominalVoltage"] = bus_voltage
+
+        _append_record(
+            records,
+            "Synchronous Generator",
+            {
+                "ComponentName": component_name,
+                "ComponentType": "80",
+                "ConnectedComponent1": f"{bus_name}:1",
+                "SystemNominalVoltage": generator_voltage,
+                "GeneratorType": generator_type_code,
+                "RatedVoltage": generator_voltage,
+                "RatedSize": _rpt_real(rated_size),
+                "RatedUnits": "0",
+                "Rated PF": _rpt_real(rated_power_factor),
+            },
+            logger=logger,
+            context=context,
+        )
+        _warn(
+            warnings,
+            f"{context}: only generator ID, voltage, kVA, power factor, and type "
+            "were mapped. Service status, phase, connection, poles, and machine "
+            "parameters are not in the workbook and were left blank; FLA, "
+            "efficiency, and RPM have no direct SKM field mapping. Verify these "
+            "values before using the generator in a study.",
+            logger,
+        )
+    return generator_buses
 
 
 def _bus_ducts(
@@ -794,10 +934,12 @@ def _ats_endpoint_name(component_type: str, label: str) -> str:
         else:
             display_label = f"ATS {label}"
     else:
-        if label.upper().startswith("ATS"):
+        if label.upper().startswith("ATS-"):
             display_label = label
+        elif label.upper().startswith("ATS "):
+            display_label = "ATS-" + label[4:]
         else:
-            display_label = f"ATS {label}"
+            display_label = f"ATS-{label}"
     return f"{display_label} ({suffix})"
 
 
@@ -877,7 +1019,118 @@ def _append_auto_transfer_switches(
 def _node_name(component_type: str, label: str) -> str:
     if component_type.upper() in {"ATS-E", "ATS-N", "ATS-L"}:
         return _ats_endpoint_name(component_type, label)
+    if component_type.upper() == "GEN":
+        return label
     return f"UTILITY {label}" if component_type == "UTILITY" else f"{component_type} {label}"
+
+
+def _has_cable_information(values: tuple[object, ...]) -> bool:
+    return any(_text(_cell(values, index)) for index in range(9, 16))
+
+
+def _merge_direct_connections(
+    records: dict[str, list[tuple[str, ...]]],
+    connections: list[tuple[str, str, str]],
+    warnings: list[str],
+    logger: logging.Logger,
+) -> None:
+    if not connections:
+        return
+
+    bus_records = [
+        dict(zip(SECTION_FIELDS["Bus"], record))
+        for record in records.get("Bus", ())
+    ]
+    buses_by_name = {bus["ComponentName"]: bus for bus in bus_records}
+    parents: dict[str, str] = {}
+
+    def find(bus_name: str) -> str:
+        parent = parents.setdefault(bus_name, bus_name)
+        if parent != bus_name:
+            parents[bus_name] = find(parent)
+        return parents[bus_name]
+
+    for source_ref, load_ref, context in connections:
+        source_bus = source_ref.rsplit(":", 1)[0]
+        load_bus = load_ref.rsplit(":", 1)[0]
+        source_voltage = buses_by_name.get(source_bus, {}).get("SystemNominalVoltage", "")
+        load_voltage = buses_by_name.get(load_bus, {}).get("SystemNominalVoltage", "")
+        source_voltage_value = _decimal_value(source_voltage)
+        load_voltage_value = _decimal_value(load_voltage)
+        if (
+            source_voltage_value is not None
+            and load_voltage_value is not None
+            and source_voltage_value != load_voltage_value
+        ):
+            _warn(
+                warnings,
+                f"{context}: direct connection has conflicting nominal voltages "
+                f"{source_voltage} and {load_voltage}; confirm the connection "
+                "with the field engineer.",
+                logger,
+            )
+            continue
+        source_root, load_root = find(source_bus), find(load_bus)
+        if source_root != load_root:
+            parents[load_root] = source_root
+
+    aliases = {bus_name: find(bus_name) for bus_name in parents}
+    if not aliases:
+        return
+
+    merged_buses: dict[str, dict[str, str]] = {}
+    for bus in bus_records:
+        original_name = bus["ComponentName"]
+        bus_name = aliases.get(original_name, original_name)
+        bus["ComponentName"] = bus_name
+        existing = merged_buses.setdefault(bus_name, {})
+        for field, value in bus.items():
+            if not value:
+                continue
+            if not existing.get(field):
+                existing[field] = value
+            elif existing[field] != value:
+                if field == "SystemNominalVoltage":
+                    existing_voltage = _decimal_value(existing[field])
+                    value_voltage = _decimal_value(value)
+                    if existing_voltage is not None and existing_voltage == value_voltage:
+                        continue
+                _warn(
+                    warnings,
+                    f"{bus_name}: directly connected buses have conflicting {field}; "
+                    f"kept {existing[field]}.",
+                    logger,
+                )
+    records["Bus"] = [
+        tuple(bus.get(field, "") for field in SECTION_FIELDS["Bus"])
+        for bus in merged_buses.values()
+    ]
+
+    connection_fields = {
+        "ConnectedComponent1",
+        "ConnectedComponent2",
+        "ConnectedComponent3",
+        "ConnectedBus",
+        "ConnectedBus2",
+        "ConnectedBus3",
+    }
+    for section, section_records in records.items():
+        if section == "Bus":
+            continue
+        fields = SECTION_FIELDS[section]
+        for record_index, record in enumerate(section_records):
+            values = dict(zip(fields, record))
+            for field in connection_fields.intersection(values):
+                value = values[field]
+                if not value:
+                    continue
+                if field.startswith("ConnectedBus"):
+                    values[field] = aliases.get(value, value)
+                    continue
+                bus_name, separator, terminal = value.rpartition(":")
+                if separator and bus_name in aliases:
+                    values[field] = f"{aliases[bus_name]}:{terminal}"
+            section_records[record_index] = tuple(values[field] for field in fields)
 
 
 def _device_name(load_type: str, load_label: str, model: str) -> str:
