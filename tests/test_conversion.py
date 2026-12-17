@@ -27,6 +27,11 @@ class WorkbookConversionTests(unittest.TestCase):
             records, warnings = build_records(path)
 
         ats = dict(zip(SECTION_FIELDS["Auto-Transfer Switch"], records["Auto-Transfer Switch"][0]))
+        cable_records = [
+            dict(zip(SECTION_FIELDS["Cable"], record))
+            for record in records["Cable"]
+        ]
+        cable_by_name = {record["ComponentName"]: record for record in cable_records}
         bus_names = [
             dict(zip(SECTION_FIELDS["Bus"], record))["ComponentName"]
             for record in records["Bus"]
@@ -44,6 +49,230 @@ class WorkbookConversionTests(unittest.TestCase):
         self.assertIn("ATS-EM-930B (E)", bus_names)
         self.assertIn("ATS EM-930-B (N)", bus_names)
         self.assertIn("ATS EM-930-B (L)", bus_names)
+        self.assertEqual(
+            cable_by_name["FEED ATS-E ATS-EM-930B"]["ConnectedComponent2"],
+            "ATS-EM-930B (E):1",
+        )
+        self.assertEqual(
+            cable_by_name["FEED ATS-N ATS EM-930-B"]["ConnectedComponent2"],
+            "ATS EM-930-B (N):1",
+        )
+        self.assertEqual(
+            cable_by_name["FEED PNL LOAD"]["ConnectedComponent1"],
+            "ATS EM-930-B (L):1",
+        )
+
+    def test_maps_transformer_feeders_by_direction_and_rated_voltage(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "SWBD", "PP-1 HERTZ", "TRANS", "T-DISC CAMLOCK", 480, "VCBB", "NO", None, 2, 250, 10, "CU", "THHN", "Magnetic", "3-1/C+G"])
+        cable_sheet.append([2, "TRANS", "T-DISC CAMLOCK", "DISC", "CAMLOCK", 480, "VCBB", "NO", None, 1, 500, 10, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        transformer_sheet = workbook.create_sheet("XFMR")
+        for _ in range(5):
+            transformer_sheet.append([None] * 9)
+        transformer_sheet.append([1, "TRANS T-DISC CAMLOCK", 480, 208, 150, 4.5, None, "DELTA - WYE GND", None])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        cables = [
+            dict(zip(SECTION_FIELDS["Cable"], record))
+            for record in records["Cable"]
+        ]
+        cable_by_name = {record["ComponentName"]: record for record in cables}
+        buses = [
+            dict(zip(SECTION_FIELDS["Bus"], record))
+            for record in records["Bus"]
+        ]
+        bus_by_name = {record["ComponentName"]: record for record in buses}
+        transformer = dict(
+            zip(
+                SECTION_FIELDS["2-Winding Transformer"],
+                records["2-Winding Transformer"][0],
+            )
+        )
+        self.assertEqual(warnings, ())
+        self.assertIn("T-DISC CAMLOCK PRIM BUS", bus_by_name)
+        self.assertEqual(
+            transformer["ConnectedComponent1"],
+            "T-DISC CAMLOCK PRIM BUS:1",
+        )
+        self.assertEqual(
+            cable_by_name["FEED TRANS T-DISC CAMLOCK"]["ConnectedComponent2"],
+            "T-DISC CAMLOCK PRIM BUS:1",
+        )
+        self.assertEqual(
+            cable_by_name["FEED DISC CAMLOCK"]["ConnectedComponent1"],
+            "T-DISC CAMLOCK:1",
+        )
+        self.assertEqual(cable_by_name["FEED DISC CAMLOCK"]["SystemNominalVoltage"], "208")
+        self.assertEqual(bus_by_name["DISC CAMLOCK"]["SystemNominalVoltage"], "208")
+
+    def test_logs_field_engineer_question_for_load_without_source(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        row = [None] * 32
+        row[3:6] = ["PNL", "UNSOURCED LOAD", 480]
+        cable_sheet.append(row)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        self.assertFalse(records.get("Cable"))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("QUESTION FOR FIELD ENGINEER", warnings[0])
+        self.assertIn("load PNL UNSOURCED LOAD has no complete declared source", warnings[0])
+
+    def test_places_main_breaker_upstream_of_its_source_panel(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "UTILITY", "SERVICE", "SWBD", "MAIN PANEL", 480, "VCBB", "NO", None, 2, 500, 40, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        main_breaker = [None] * 32
+        main_breaker[0:8] = [2, "SWBD", "MAIN PANEL", "CB MAIN", None, 480, "VCB", "NO"]
+        main_breaker[19:23] = ["SIEMENS", "QJ23B100", 22, 100]
+        cable_sheet.append(main_breaker)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        cable = dict(zip(SECTION_FIELDS["Cable"], records["Cable"][0]))
+        breaker = dict(
+            zip(SECTION_FIELDS["Protective Device"], records["Protective Device"][0])
+        )
+        self.assertEqual(warnings, ())
+        self.assertEqual(
+            cable["ConnectedComponent2"],
+            f"{breaker['ComponentName']}:1",
+        )
+        self.assertEqual(
+            breaker["ConnectedComponent1"],
+            "FEED SWBD MAIN PANEL:2",
+        )
+        self.assertEqual(breaker["ConnectedComponent2"], "SWBD MAIN PANEL:1")
+
+    def test_does_not_treat_blank_load_type_with_label_as_main_breaker(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "UTILITY", "SERVICE", "SWBD", "MAIN PANEL", 480, "VCBB", "NO", None, 2, 500, 40, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        spare = [None] * 32
+        spare[0:5] = [2, "SWBD", "MAIN PANEL", None, "SPARE-1"]
+        spare[5:8] = [480, "VCB", "NO"]
+        spare[9:16] = [2, 100, 10, "CU", "THHN", "Magnetic", "4-1/C+G"]
+        spare[19:23] = ["SIEMENS", "SHJD69400HGT", 65, 400]
+        cable_sheet.append(spare)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        cable = dict(zip(SECTION_FIELDS["Cable"], records["Cable"][0]))
+        self.assertEqual(cable["ConnectedComponent2"], "SWBD MAIN PANEL:1")
+        self.assertNotIn("Protective Device", records)
+        self.assertTrue(any("source or load type/label is missing" in warning for warning in warnings))
+
+    def test_logs_field_engineer_question_for_main_breaker_without_source(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        main_breaker = [None] * 32
+        main_breaker[3:8] = ["CB MAIN", None, 480, "VCB", "NO"]
+        main_breaker[19:23] = ["SIEMENS", "QJ23B100", 22, 100]
+        cable_sheet.append(main_breaker)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        self.assertNotIn("Protective Device", records)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("QUESTION FOR FIELD ENGINEER", warnings[0])
+        self.assertIn("main protective device has no complete declared SOURCE panel", warnings[0])
+
+    def test_skips_incomplete_auto_transfer_switch_with_warning(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "SWBD", "GEN", "ATS-E", "FIRE PUMP", 480, "VCBB", "NO", None, 2, 25, 10, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        cable_sheet.append([2, "ATS-L", "FIRE PUMP", "PNL", "LOAD", 480, "VCBB", "NO", None, 2, 25, 10, "CU", "THHN", "Magnetic", "4-1/C+G"])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        self.assertNotIn("Auto-Transfer Switch", records)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ATS FIRE PUMP", warnings[0])
+        self.assertIn("N terminal(s) are missing", warnings[0])
+
+    def test_uses_skm_unspecified_value_for_missing_or_unsupported_conductor_count(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "SWBD", "A", "PNL", "B", 480, "VCBB", "NO", None, None, 100, 10, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        cable_sheet.append([2, "SWBD", "B", "PNL", "C", 480, "VCBB", "NO", None, 10, 100, 10, "CU", "THHN", "Magnetic", "4-1/C+G"])
+        cable_sheet.append([3, "SWBD", "C", "PNL", "D", 480, "VCBB", "NO", None, 1.5, 100, 10, "CU", "THHN", "Magnetic", "4-1/C+G"])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        cable_records = [
+            dict(zip(SECTION_FIELDS["Cable"], record)) for record in records["Cable"]
+        ]
+        self.assertEqual([record["#/Conductors"] for record in cable_records], ["0", "0", "0"])
+        self.assertEqual(len(warnings), 3)
+        self.assertTrue(all("SKM conductor count was set to 0" in warning for warning in warnings))
+
+    def test_uses_generic_skm_type_for_unrecognized_circuit_breaker(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        breaker_row = [None] * 32
+        breaker_row[0:8] = [1, "SWBD", "MAIN", "DISC", "FAN", 480, "VCB", "NO"]
+        breaker_row[9:16] = [2, 100, 10, "CU", "THHN", "Magnetic", "4-1/C+G"]
+        breaker_row[19:23] = ["ACME", "UNLISTED MODEL", 22, 100]
+        cable_sheet.append(breaker_row)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path)
+
+        protection = dict(
+            zip(SECTION_FIELDS["Protective Device"], records["Protective Device"][0])
+        )
+        self.assertEqual(protection["ProtectionType"], "11001")
+        self.assertEqual(warnings, ())
 
     def test_maps_cable_to_expected_library_entry(self) -> None:
         workbook = Workbook()

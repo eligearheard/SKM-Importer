@@ -3,7 +3,7 @@ from decimal import Decimal, InvalidOperation
 import logging
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 
 from openpyxl import load_workbook
 
@@ -211,22 +211,41 @@ def build_records(
                     log,
                 )
             is_main_protection = has_protection and (
-                load_type in {"CB MAIN", "FUSE MAIN"} or not load_type
+                load_type in {"CB MAIN", "FUSE MAIN"}
+                or not load_type and not load_label
             )
+            if is_main_protection and not (source_type and source_label):
+                _warn(
+                    warnings,
+                    f"{row_context}: QUESTION FOR FIELD ENGINEER: main protective "
+                    "device has no complete declared SOURCE panel; it was not "
+                    "imported. Confirm the SOURCE type and name.",
+                    log,
+                )
+                continue
             if source_type and source_label and is_main_protection:
+                voltage = _text(_cell(values, 5))
+                source_transformer_side = _transformer_side(
+                    source_type,
+                    source_label,
+                    transformer_sides,
+                    "secondary",
+                )
                 source_ref = (
                     f"{source_bp_node}:1"
                     if source_bp_node
                     else _endpoint_ref(
                         source_type,
                         source_label,
-                        _text(_cell(values, 5)),
                         transformer_sides,
+                        "secondary",
                     )
                 )
                 if source_ref is None:
                     _warn(warnings, f"{row_context}: main protective device has an unresolved source endpoint.", log)
                     continue
+                if source_transformer_side is not None:
+                    voltage = source_transformer_side[1]
                 incoming_cable_name = incoming_cables.get(source_ref)
                 if incoming_cable_name is None:
                     _warn(warnings, f"{row_context}: no incoming feeder was found for the main protective device.", log)
@@ -291,25 +310,60 @@ def build_records(
                 continue
 
             if not all((source_type, source_label, load_type, load_label)):
-                _warn(warnings, f"{row_context}: skipped because a source or load type/label is missing.", log)
+                if load_type and load_label and not (source_type and source_label):
+                    _warn(
+                        warnings,
+                        f"{row_context}: QUESTION FOR FIELD ENGINEER: load "
+                        f"{load_type} {load_label} has no complete declared source; "
+                        "feeder was not imported. Confirm the source type and name.",
+                        log,
+                    )
+                else:
+                    _warn(warnings, f"{row_context}: skipped because a source or load type/label is missing.", log)
                 continue
 
             voltage = _text(_cell(values, 5))
+            source_transformer_side = _transformer_side(
+                source_type,
+                source_label,
+                transformer_sides,
+                "secondary",
+            )
+            load_transformer_side = _transformer_side(
+                load_type,
+                load_label,
+                transformer_sides,
+                "primary",
+            )
             source_ref = (
                 f"{source_bp_node}:1"
                 if source_bp_node
-                else _endpoint_ref(source_type, source_label, voltage, transformer_sides)
+                else _endpoint_ref(
+                    source_type,
+                    source_label,
+                    transformer_sides,
+                    "secondary",
+                )
             )
             if source_type.upper() == "BUS RISER" and row_number in riser_segment_by_row:
                 source_ref = f"{riser_segment_by_row[row_number]}:1"
             load_ref = (
                 f"{load_bp_node}:1"
                 if load_bp_node
-                else _endpoint_ref(load_type, load_label, voltage, transformer_sides)
+                else _endpoint_ref(
+                    load_type,
+                    load_label,
+                    transformer_sides,
+                    "primary",
+                )
             )
             if source_ref is None or load_ref is None:
                 _warn(warnings, f"{row_context}: skipped because a transformer endpoint is ambiguous or missing from XFMR.", log)
                 continue
+            if source_transformer_side is not None:
+                voltage = source_transformer_side[1]
+            elif load_transformer_side is not None:
+                voltage = load_transformer_side[1]
             log.debug("%s endpoint resolution: source=%s load=%s", row_context, source_ref, load_ref)
 
             for component_type, label in ((source_type, source_label), (load_type, load_label)):
@@ -353,6 +407,15 @@ def build_records(
                     continue
             cable_names.add(cable_name)
             circular_mils = _circular_mils(_cell(values, 10))
+            conductor_count = _conductor_count(_cell(values, 9))
+            if not conductor_count:
+                _warn(
+                    warnings,
+                    f"{row_context}: conductor count {_text(_cell(values, 9)) or '<blank>'} "
+                    "is missing or not an integer from 1 to 6; SKM conductor count was set to 0.",
+                    log,
+                )
+                conductor_count = "0"
 
             model = _text(_cell(values, 20))
             device_name = _device_name(load_type, load_label, model)
@@ -404,7 +467,7 @@ def build_records(
                 "Installation": "Conduit",
                 "VoltageRating": "600",
                 "CircularMils": circular_mils,
-                "#/Conductors": _conductor_count(_cell(values, 9)),
+                "#/Conductors": conductor_count,
             }
             is_busway_cable = False
             if (
@@ -452,7 +515,7 @@ def build_records(
 
         for bus in buses.values():
             _append_record(records, "Bus", bus, logger=log, context="FIELD CABLEOCP bus aggregation")
-        _append_auto_transfer_switches(records, ats_groups, logger=log)
+        _append_auto_transfer_switches(records, ats_groups, warnings, logger=log)
         for bus_name, (utility_name, voltage) in utilities.items():
             _append_record(
                 records,
@@ -680,20 +743,37 @@ def _unique_feeder_name(base_name: str, used_names: set[str], suffix: int) -> st
 def _endpoint_ref(
     component_type: str,
     label: str,
-    voltage: str,
     transformer_sides: dict[str, tuple[str, str, str, str]],
+    transformer_side: Literal["primary", "secondary"],
 ) -> str | None:
-    if component_type != "TRANS":
+    if component_type.upper() != "TRANS":
         return f"{_node_name(component_type, label)}:1"
-    sides = transformer_sides.get(f"TRANS {label}".casefold())
-    if sides is None:
+    side = _transformer_side(
+        component_type,
+        label,
+        transformer_sides,
+        transformer_side,
+    )
+    return f"{side[0]}:1" if side is not None else None
+
+
+def _transformer_side(
+    component_type: str,
+    label: str,
+    transformer_sides: dict[str, tuple[str, str, str, str]],
+    side: Literal["primary", "secondary"],
+) -> tuple[str, str] | None:
+    if component_type.upper() != "TRANS":
         return None
-    primary_bus, secondary_bus, primary_voltage, secondary_voltage = sides
-    if voltage and voltage == primary_voltage:
-        return f"{primary_bus}:1"
-    if voltage and voltage == secondary_voltage:
-        return f"{secondary_bus}:1"
-    return None
+    transformer = transformer_sides.get(f"TRANS {label}".casefold())
+    if transformer is None:
+        return None
+    primary_bus, secondary_bus, primary_voltage, secondary_voltage = transformer
+    return (
+        (primary_bus, primary_voltage)
+        if side == "primary"
+        else (secondary_bus, secondary_voltage)
+    )
 
 
 def _ats_key(label: str) -> str:
@@ -752,6 +832,7 @@ def _ats_base_name(endpoints: dict[str, str]) -> str:
 def _append_auto_transfer_switches(
     records: dict[str, list[tuple[str, ...]]],
     ats_groups: dict[str, dict[str, str]],
+    warnings: list[str],
     logger: logging.Logger,
 ) -> None:
     for endpoints in ats_groups.values():
@@ -759,6 +840,17 @@ def _append_auto_transfer_switches(
             continue
         component_name = _ats_base_name(endpoints)
         if not component_name:
+            continue
+        missing_endpoints = [
+            suffix for suffix in ("E", "N", "L") if not endpoints.get(suffix)
+        ]
+        if missing_endpoints:
+            _warn(
+                warnings,
+                f"{component_name}: ATS switch was not generated because its "
+                f"{', '.join(missing_endpoints)} terminal(s) are missing.",
+                logger,
+            )
             continue
         emergency_bus = endpoints.get("E", "")
         normal_bus = endpoints.get("N", "")
@@ -813,6 +905,8 @@ def _protection_code(device_name: str, model: str) -> str:
         return "11001"
     if model.upper() in {"EHB", "LA", "NF", "QB", "QP", "TED", "TEY", "THQB", "TQD"}:
         return "11003"
+    if device_name.startswith("CB "):
+        return "11001"
     return ""
 
 
@@ -884,10 +978,10 @@ def _conductor_type(value: object) -> str:
 
 
 def _conductor_count(value: object) -> str:
-    try:
-        count = int(float(_text(value)))
-    except ValueError:
+    count_value = _decimal_value(value)
+    if count_value is None or count_value != count_value.to_integral_value():
         return ""
+    count = int(count_value)
     return str(count - 1) if 1 <= count <= 6 else ""
 
 
