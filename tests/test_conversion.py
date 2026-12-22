@@ -371,7 +371,7 @@ class WorkbookConversionTests(unittest.TestCase):
         self.assertEqual(transformer["ConnectedComponent2"], "UTILITY WAC:1")
         self.assertEqual(breaker["ConnectedComponent1"], "UTILITY WAC:1")
         self.assertEqual(breaker["ConnectedComponent2"], "FEED SWBD SSM-930B:1")
-        self.assertEqual(cable["ConnectedComponent1"], f"{breaker['ComponentName']}:1")
+        self.assertEqual(cable["ConnectedComponent1"], f"{breaker['ComponentName']}:2")
         self.assertEqual(cable["ConnectedComponent2"], "SWBD SSM-930B:1")
 
     def test_does_not_add_assumed_transformer_when_service_transformer_exists(self) -> None:

@@ -573,7 +573,7 @@ def build_records(
                 "ComponentName": cable_name,
                 "ComponentType": "20",
                 "ConnectedComponent1": (
-                    f"{device_name}:1" if protection_before_cable else source_ref
+                    f"{device_name}:2" if protection_before_cable else source_ref
                 ),
                 "ConnectedComponent2": (
                     load_ref
