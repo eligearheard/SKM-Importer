@@ -1,6 +1,6 @@
 # SKM Importer
 
-Desktop application for inspecting Excel workbooks and SKM Power*Tools `.rpt` exports before generating an import report.
+Desktop application for converting field-survey Excel workbooks into SKM Power*Tools `.rpt` import reports.
 
 ## Easiest: Download the app
 
@@ -9,6 +9,8 @@ Once a Windows release is published, download `SKM-Importer.exe` from [the lates
 Windows may display a SmartScreen warning because the app is not code-signed.
 
 The app checks for updates when it opens and every 5 minutes by default. Change the **Auto-check every** value and select **Save** to use a different interval (1 to 1,440 minutes); the setting persists across launches. You can also use **Check for updates** at any time. When an update is available, choose **Yes** to download and install it; the app closes briefly and reopens with the new version. Users with an already-downloaded older executable must download this update-enabled release once; later releases can be installed from within the app.
+
+Updater diagnostics are written to `%LOCALAPPDATA%\SKM Importer\update.log`; the previous log is retained as `update.previous.log` when the current log exceeds 1 MB.
 
 ## Build a Windows download
 
@@ -25,7 +27,7 @@ git push origin v0.1.0
 
 Run `setup.bat` once, then `run.bat`. This creates a local virtual environment and installs the dependencies.
 
-The app currently inspects `.xls`, `.xlsx`, and `.xlsm` workbooks and an SKM `.rpt` reference export. It reports workbook sheets, formulas, Excel formula errors, SKM sections, field counts, and malformed records with visible progress. It does not generate a project `.rpt` yet; workbook-to-SKM field mappings must be verified before producing engineering data.
+The app reads `.xlsx` and `.xlsm` field-survey workbooks and generates an SKM `.rpt` using its built-in section and field schema; no reference report is needed. It maps feeder/cable, bus, bus duct, utility, two-winding transformer, synchronous generator, main breaker/fuse, and three-terminal auto-transfer switch data. Generator ID, voltage, kVA, power factor, and type are mapped from the `GENERATOR` sheet; the generator's bus uses the exact GEN endpoint label from `FIELD CABLEOCP`. Generator settings absent from the workbook are left blank and logged for field-engineer verification. Feeder connections follow each row's declared source and load endpoints. Rows with no cable data and no protective device connect their endpoints directly on a shared bus; cable records are generated when cable data is provided. A `CB MAIN` or `FUSE MAIN` load type places the protective device upstream of the panel declared in the source fields; a blank load type with a populated load name is not treated as a main device. Transformer links follow feeder direction (incoming to primary, outgoing from secondary) and use the selected terminal's rated voltage. ATS-E, ATS-N, and ATS-L endpoints are linked into one switch record; emergency endpoint names use `ATS-<name> (E)`, normal/load endpoint names use `ATS <name> (N/L)`, and the switch uses the base `ATS <name>` name. Incomplete ATS groups are skipped with a warning. A populated load with a missing or incomplete source is skipped and logged as a question for the field engineer. Cable records link to the IEEE 141 - Red Book / NEC Table 310-16 library, with conductor size, duct material, installation, and voltage rating mapped for SKM; unsupported cable sizes are reported as warnings. Missing or unsupported conductor counts are exported as SKM's unspecified value (`0`) with a warning. Overcurrent protective-device manufacturer, model, interrupting rating, and sensor/plug survey values are placed in their corresponding fields for display, while the protective-device library name, TCC reference, and SKM Settings remain blank. Treat these survey values as unverified placeholders and manually verify/link the device before relying on it in a study. Other values not present in the workbook are left blank, and skipped or incomplete data is reported as validation warnings. Each run also writes a detailed `.log` beside the report, including workbook scan progress, row mappings, generated records, warnings, and exceptions. The log for a given report is replaced on the next run. Review the generated report and warnings before importing it into SKM.
 
 ## Run tests
 
