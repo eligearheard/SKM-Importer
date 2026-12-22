@@ -533,6 +533,7 @@ def build_records(
 
             model = _text(_cell(values, 20))
             device_name = _device_name(load_type, load_label, model)
+            protection_before_cable = has_protection and source_type.upper() == "UTILITY"
             if has_protection:
                 if device_name in device_names:
                     device_name = f"{device_name} {row_number}"
@@ -547,8 +548,12 @@ def build_records(
                     {
                         "ComponentName": device_name,
                         "ComponentType": "112",
-                        "ConnectedComponent1": f"{cable_name}:2",
-                        "ConnectedComponent2": load_ref,
+                        "ConnectedComponent1": (
+                            source_ref if protection_before_cable else f"{cable_name}:2"
+                        ),
+                        "ConnectedComponent2": (
+                            f"{cable_name}:1" if protection_before_cable else load_ref
+                        ),
                         "SystemNominalVoltage": _rpt_real(voltage),
                         "ProtectionType": protection_code,
                         "Manufacturer": protection_values[0],
@@ -567,8 +572,14 @@ def build_records(
             cable_values = {
                 "ComponentName": cable_name,
                 "ComponentType": "20",
-                "ConnectedComponent1": source_ref,
-                "ConnectedComponent2": f"{device_name}:1" if has_protection else load_ref,
+                "ConnectedComponent1": (
+                    f"{device_name}:1" if protection_before_cable else source_ref
+                ),
+                "ConnectedComponent2": (
+                    load_ref
+                    if protection_before_cable or not has_protection
+                    else f"{device_name}:1"
+                ),
                 "SystemNominalVoltage": voltage,
                 "CableSize": _text(_cell(values, 10)),
                 "Length": _text(_cell(values, 11)),

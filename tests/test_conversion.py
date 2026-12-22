@@ -334,6 +334,46 @@ class WorkbookConversionTests(unittest.TestCase):
         self.assertIn("999999.9", generated_report)
         self.assertIn("TRANS UTILITY-SERVICE", generated_report)
 
+    def test_places_utility_feeder_breaker_before_feeder_in_infinite_bus_mode(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        service_feeder = [
+            1, "UTILITY", "WAC", "SWBD", "SSM-930B", 480,
+            "VCBB", "NO", None, 4, 500, 20, "CU", "THHN",
+            "Magnetic", "4-1/C+G",
+        ]
+        service_feeder.extend([None] * (19 - len(service_feeder)))
+        service_feeder.extend(["SIEMENS", "SBS4040", 100, 4000])
+        cable_sheet.append(service_feeder)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path, infinite_bus=True)
+
+        breaker = dict(
+            zip(SECTION_FIELDS["Protective Device"], records["Protective Device"][0])
+        )
+        cable = dict(zip(SECTION_FIELDS["Cable"], records["Cable"][0]))
+        transformer = dict(
+            zip(
+                SECTION_FIELDS["2-Winding Transformer"],
+                records["2-Winding Transformer"][0],
+            )
+        )
+        utility = dict(zip(SECTION_FIELDS["Utility"], records["Utility"][0]))
+
+        self.assertEqual(warnings, ())
+        self.assertEqual(utility["ConnectedComponent1"], "UTILITY WAC PRIMARY BUS:1")
+        self.assertEqual(transformer["ConnectedComponent2"], "UTILITY WAC:1")
+        self.assertEqual(breaker["ConnectedComponent1"], "UTILITY WAC:1")
+        self.assertEqual(breaker["ConnectedComponent2"], "FEED SWBD SSM-930B:1")
+        self.assertEqual(cable["ConnectedComponent1"], f"{breaker['ComponentName']}:1")
+        self.assertEqual(cable["ConnectedComponent2"], "SWBD SSM-930B:1")
+
     def test_does_not_add_assumed_transformer_when_service_transformer_exists(self) -> None:
         workbook = Workbook()
         cable_sheet = workbook.active
