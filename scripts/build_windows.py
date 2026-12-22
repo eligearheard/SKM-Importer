@@ -39,6 +39,10 @@ def runtime_search_directories() -> tuple[Path, ...]:
 
 
 def build() -> None:
+    subprocess.run(
+        [sys.executable, "-m", "compileall", "-q", "skm_importer", "main.py"],
+        check=True,
+    )
     runtime_dlls = find_runtime_dlls(runtime_search_directories())
     command = [
         sys.executable,
