@@ -195,6 +195,18 @@ Write-UpdateLog "Original application process exited"
 # Allow OS to finish cleaning up open handles
 Start-Sleep -Milliseconds 500
 
+        """param([string]$TargetPath, [string]$DownloadPath)
+$ErrorActionPreference = 'Stop'
+$deadline = [DateTime]::UtcNow.AddSeconds(60)
+do {
+    $runningProcesses = Get-CimInstance -ClassName Win32_Process |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $TargetPath }
+    if (-not $runningProcesses) { break }
+    if ([DateTime]::UtcNow -ge $deadline) {
+        throw "Timed out waiting for SKM Importer processes to exit."
+    }
+    Start-Sleep -Milliseconds 250
+} while ($true)
 $BackupPath = "$TargetPath.previous"
 $UpdatedProcess = $null
 try {
@@ -274,8 +286,6 @@ try {
             "Bypass",
             "-File",
             str(helper_path),
-            "-ProcessId",
-            str(os.getpid()),
             "-TargetPath",
             str(target_path),
             "-DownloadPath",
