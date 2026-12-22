@@ -7,11 +7,11 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
-from textwrap import dedent
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from textwrap import dedent
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 
@@ -110,6 +110,90 @@ _UPDATE_HELPER_SCRIPT = dedent(
         [System.Windows.MessageBox]::Show("SKM Importer could not complete the update: $($_.Exception.Message)", "Update failed") | Out-Null
     }
     """
+).lstrip()
+
+_UPDATE_HELPER_SCRIPT = dedent(
+    r"""
+    param([string]$TargetPath, [string]$DownloadPath, [string]$LogPath, [string]$Version, [string]$ReadyPath)
+    $ErrorActionPreference = 'Stop'
+    function Write-UpdateLog([string]$Message) {
+        Add-Content -LiteralPath $LogPath -Value "$(Get-Date -Format o) $Message" -Encoding UTF8
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $runningProcesses = Get-CimInstance -ClassName Win32_Process |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $TargetPath }
+        if (-not $runningProcesses) { break }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "Timed out waiting for SKM Importer processes to exit."
+        }
+        Start-Sleep -Milliseconds 250
+    } while ($true)
+    $BackupPath = "$TargetPath.previous"
+    $UpdatedProcess = $null
+    try {
+        Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $TargetPath -Destination $BackupPath -Force
+        Write-UpdateLog "Moved existing executable to backup=$BackupPath"
+        Move-Item -LiteralPath $DownloadPath -Destination $TargetPath -Force
+        Write-UpdateLog "Placed downloaded executable at target=$TargetPath"
+
+        Get-ChildItem Env: | Where-Object {
+            ($_.Name -like "*MEI*" -or $_.Name -like "PYI*" -or $_.Name -like "_PYI_*") -and
+            $_.Name -ne "PYINSTALLER_RESET_ENVIRONMENT"
+        } | ForEach-Object {
+            Remove-Item "Env:\$($_.Name)" -ErrorAction SilentlyContinue
+        }
+
+        $PreviousReadyPath = $env:SKM_IMPORTER_UPDATE_READY_FILE
+        $env:SKM_IMPORTER_UPDATE_READY_FILE = $ReadyPath
+        $UpdatedProcess = Start-Process -FilePath $TargetPath -PassThru
+        if ($null -eq $PreviousReadyPath) {
+            Remove-Item Env:\SKM_IMPORTER_UPDATE_READY_FILE -ErrorAction SilentlyContinue
+        } else {
+            $env:SKM_IMPORTER_UPDATE_READY_FILE = $PreviousReadyPath
+        }
+        Write-UpdateLog "Started updated executable; pid=$($UpdatedProcess.Id)"
+        $StartupDeadline = (Get-Date).AddSeconds(30)
+        while (-not (Test-Path -LiteralPath $ReadyPath) -and (Get-Date) -lt $StartupDeadline) {
+            $UpdatedProcess.Refresh()
+            if ($UpdatedProcess.HasExited) {
+                throw "Updated executable exited before startup readiness; exit code $($UpdatedProcess.ExitCode)."
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not (Test-Path -LiteralPath $ReadyPath)) {
+            throw "Updated executable did not signal startup readiness within 30 seconds."
+        }
+        Write-UpdateLog "Updated executable signaled startup readiness"
+        Remove-Item -LiteralPath $BackupPath -Force
+        Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Split-Path -Parent $DownloadPath) -Recurse -Force -ErrorAction SilentlyContinue
+        Write-UpdateLog "Update helper completed"
+    } catch {
+        Write-UpdateLog "Update failed: $($_.Exception.ToString())"
+        if ($null -ne $UpdatedProcess) {
+            $UpdatedProcess.Refresh()
+            if (-not $UpdatedProcess.HasExited) {
+                Stop-Process -Id $UpdatedProcess.Id -Force -ErrorAction SilentlyContinue
+                Wait-Process -Id $UpdatedProcess.Id -ErrorAction SilentlyContinue
+                Write-UpdateLog "Stopped updated executable after failed startup"
+            }
+        }
+        if (Test-Path -LiteralPath $BackupPath) {
+            Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $BackupPath -Destination $TargetPath -Force
+            Write-UpdateLog "Restored backup executable"
+            $RestoredProcess = Start-Process -FilePath $TargetPath -PassThru
+            Write-UpdateLog "Restarted restored executable; pid=$($RestoredProcess.Id)"
+        }
+        Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Split-Path -Parent $DownloadPath) -Recurse -Force -ErrorAction SilentlyContinue
+        Add-Type -AssemblyName PresentationFramework
+        [System.Windows.MessageBox]::Show("SKM Importer could not complete the update: $($_.Exception.Message)", "Update failed") | Out-Null
+    }
+"""
 ).lstrip()
 
 
@@ -273,7 +357,7 @@ def install_update(download_path: Path, version: str | None = None) -> None:
     mei_pass = getattr(sys, "_MEIPASS", None)
     clean_env = _clean_pyinstaller_environment(os.environ, mei_pass)
 
-    # 2. Write the PowerShell helper with sanitized execution and a process-exit wait
+    # 2. PowerShell helper with sanitized execution and brief wait to allow file unlock
     helper_path.write_text(_UPDATE_HELPER_SCRIPT, encoding="utf-8")
 
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
