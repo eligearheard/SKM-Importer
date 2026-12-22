@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
-from openpyxl import load_workbook
+import openpyxl  # pyright: ignore[reportMissingModuleSource]
 
 from .rpt_schema import SECTION_DEFAULTS, SECTION_FIELDS
 
@@ -84,7 +84,7 @@ def build_records(
         log.error("Input workbook does not exist: %s", path)
         raise FileNotFoundError(f"Workbook not found: {path}")
 
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         log.info("Workbook opened; sheets: %s", workbook.sheetnames)
         if "FIELD CABLEOCP" not in workbook.sheetnames:
@@ -294,8 +294,59 @@ def build_records(
                     voltage = source_transformer_side[1]
                 incoming_cable_name = incoming_cables.get(source_ref)
                 if incoming_cable_name is None:
-                    _warn(warnings, f"{row_context}: no incoming feeder was found for the main protective device.", log)
-                    continue
+                    direct_connection_index = next(
+                        (
+                            index
+                            for index, (_, direct_load_ref, _) in enumerate(direct_connections)
+                            if direct_load_ref == source_ref
+                        ),
+                        None,
+                    )
+                    if direct_connection_index is None:
+                        _warn(warnings, f"{row_context}: no incoming feeder was found for the main protective device.", log)
+                        continue
+
+                    direct_source_ref, _, _ = direct_connections.pop(
+                        direct_connection_index
+                    )
+                    base_cable_name = f"FEED {source_type} {source_label}"
+                    incoming_cable_name = _unique_component_name(
+                        base_cable_name,
+                        cable_names,
+                    )
+                    if incoming_cable_name != base_cable_name:
+                        _warn(
+                            warnings,
+                            f"{row_context}: duplicate topology-only feeder name "
+                            f"{base_cable_name}; generated {incoming_cable_name}.",
+                            log,
+                        )
+                    cable_names.add(incoming_cable_name)
+                    _append_record(
+                        records,
+                        "Cable",
+                        {
+                            "ComponentName": incoming_cable_name,
+                            "ComponentType": "20",
+                            "ConnectedComponent1": direct_source_ref,
+                            "ConnectedComponent2": source_ref,
+                            "SystemNominalVoltage": voltage,
+                            "InsulationType": "",
+                            "KeyInLibrary": "0",
+                        },
+                        logger=log,
+                        context=f"{row_context} topology-only incoming feeder",
+                    )
+                    cable_indexes[incoming_cable_name] = len(records["Cable"]) - 1
+                    incoming_cables[source_ref] = incoming_cable_name
+                    _warn(
+                        warnings,
+                        f"{row_context}: no cable data was supplied for the "
+                        f"incoming feeder {incoming_cable_name}; cable size and "
+                        "length remain blank. Verify feeder electrical data "
+                        "before study.",
+                        log,
+                    )
 
                 cable_index = cable_indexes[incoming_cable_name]
                 cable_fields = SECTION_FIELDS["Cable"]

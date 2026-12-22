@@ -424,6 +424,80 @@ class WorkbookConversionTests(unittest.TestCase):
         )
         self.assertEqual(breaker["ConnectedComponent2"], "SWBD MAIN PANEL:1")
 
+    def test_preserves_switchboard_and_main_breaker_after_direct_connection(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "UTILITY", "WAC", "SWBD", "SSM-930B", 480])
+        main_breaker = [None] * 32
+        main_breaker[0:8] = [2, "SWBD", "SSM-930B", "CB MAIN", None, 480, "VCB", "NO"]
+        main_breaker[19:23] = ["SIEMENS", "SBS4040", 100, 4000]
+        cable_sheet.append(main_breaker)
+        cable_sheet.append(
+            [
+                3, "SWBD", "SSM-930B", "SWBD", "MSB-930B", 480,
+                "VCBB", "NO", None, 4, 500, 20, "CU", "THHN",
+                "Magnetic", "4-1/C+G",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path, infinite_bus=True)
+
+        buses = {
+            entry["ComponentName"]
+            for entry in (
+                dict(zip(SECTION_FIELDS["Bus"], record))
+                for record in records["Bus"]
+            )
+        }
+        cables = {
+            entry["ComponentName"]: entry
+            for entry in (
+                dict(zip(SECTION_FIELDS["Cable"], record))
+                for record in records["Cable"]
+            )
+        }
+        breaker = dict(
+            zip(SECTION_FIELDS["Protective Device"], records["Protective Device"][0])
+        )
+        transformer = dict(
+            zip(
+                SECTION_FIELDS["2-Winding Transformer"],
+                records["2-Winding Transformer"][0],
+            )
+        )
+
+        self.assertIn("SWBD SSM-930B", buses)
+        self.assertEqual(transformer["ConnectedComponent2"], "UTILITY WAC:1")
+        self.assertEqual(
+            cables["FEED SWBD SSM-930B"]["ConnectedComponent1"],
+            "UTILITY WAC:1",
+        )
+        self.assertEqual(
+            cables["FEED SWBD SSM-930B"]["ConnectedComponent2"],
+            f"{breaker['ComponentName']}:1",
+        )
+        self.assertEqual(cables["FEED SWBD SSM-930B"]["CableSize"], "")
+        self.assertEqual(cables["FEED SWBD SSM-930B"]["Length"], "")
+        self.assertEqual(cables["FEED SWBD SSM-930B"]["KeyInLibrary"], "0")
+        self.assertEqual(
+            breaker["ConnectedComponent1"],
+            "FEED SWBD SSM-930B:2",
+        )
+        self.assertEqual(breaker["ConnectedComponent2"], "SWBD SSM-930B:1")
+        self.assertEqual(
+            cables["FEED SWBD MSB-930B"]["ConnectedComponent1"],
+            "SWBD SSM-930B:1",
+        )
+        self.assertTrue(
+            any("cable size and length remain blank" in warning for warning in warnings)
+        )
+
     def test_does_not_treat_blank_load_type_with_label_as_main_breaker(self) -> None:
         workbook = Workbook()
         cable_sheet = workbook.active
