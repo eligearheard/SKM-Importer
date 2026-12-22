@@ -258,6 +258,120 @@ class WorkbookConversionTests(unittest.TestCase):
             "T2 PRIM BUS:1",
         )
 
+    def test_adds_infinite_bus_and_assumed_transformer_when_enabled(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append(
+            [
+                1, "UTILITY", "SERVICE", "SWBD", "MAIN PANEL", 480,
+                "VCBB", "NO", None, 2, 500, 40, "CU", "THHN",
+                "Magnetic", "4-1/C+G",
+            ]
+        )
+        main_breaker = [None] * 32
+        main_breaker[0:8] = [2, "SWBD", "MAIN PANEL", "CB MAIN", None, 480, "VCB", "NO"]
+        main_breaker[19:23] = ["GE", "SKPB", 65, 2500]
+        cable_sheet.append(main_breaker)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, warnings = build_records(path, infinite_bus=True)
+            default_records, _ = build_records(path)
+            output_path = Path(temporary_directory) / "infinite-bus.rpt"
+            _, report = generate_import_report(
+                path,
+                output_path,
+                infinite_bus=True,
+            )
+            generated_report = output_path.read_text(encoding="utf-8")
+
+        self.assertEqual(warnings, ())
+        utility = dict(zip(SECTION_FIELDS["Utility"], records["Utility"][0]))
+        transformer = dict(
+            zip(SECTION_FIELDS["2-Winding Transformer"], records["2-Winding Transformer"][0])
+        )
+        self.assertEqual(utility["ConnectedComponent1"], "UTILITY SERVICE PRIMARY BUS:1")
+        self.assertEqual(utility["SystemNominalVoltage"], "480")
+        self.assertEqual(utility["SC Contribution Unit"], "1")
+        self.assertEqual(utility["SC Contribution 3P"], "999999.9")
+        self.assertEqual(utility["SC Contribution SLG"], "333333.3")
+        self.assertEqual(utility["X/R 3P"], "9999.000")
+        self.assertEqual(utility["X/R SLG"], "9999.000")
+        self.assertEqual(utility["RPos PU"], "0.000000")
+        self.assertEqual(utility["XPos PU"], "0.000100")
+        self.assertEqual(transformer["ComponentName"], "TRANS UTILITY-SERVICE")
+        self.assertEqual(transformer["ConnectedComponent1"], "UTILITY SERVICE PRIMARY BUS:1")
+        self.assertEqual(transformer["ConnectedComponent2"], "UTILITY SERVICE:1")
+        self.assertEqual(transformer["Nominal kVA"], "2000.0")
+        self.assertEqual(transformer["FullLoad kVA"], "2500.0")
+        self.assertEqual(transformer["SystemNominalVoltage"], "480")
+        self.assertEqual(transformer["SystemNominalVoltageSecondary"], "480")
+        self.assertEqual(transformer["Pri Connection"], "0")
+        self.assertEqual(transformer["Sec Connection"], "2")
+        self.assertAlmostEqual(
+            (float(transformer["Rpos"]) ** 2 + float(transformer["Xpos"]) ** 2) ** 0.5,
+            5.75,
+            places=3,
+        )
+        self.assertEqual(transformer["Rpos"], transformer["Rzero"])
+        self.assertEqual(transformer["Xpos"], transformer["Xzero"])
+        self.assertAlmostEqual(
+            float(transformer["Xpos"]) / float(transformer["Rpos"]),
+            3.1562,
+            places=3,
+        )
+        self.assertEqual(default_records.get("2-Winding Transformer", []), [])
+        default_utility = dict(
+            zip(SECTION_FIELDS["Utility"], default_records["Utility"][0])
+        )
+        self.assertEqual(default_utility["ConnectedComponent1"], "UTILITY SERVICE:1")
+        self.assertEqual(default_utility["SC Contribution Unit"], "2")
+        self.assertEqual(report.errors, ())
+        self.assertIn("999999.9", generated_report)
+        self.assertIn("TRANS UTILITY-SERVICE", generated_report)
+
+    def test_does_not_add_assumed_transformer_when_service_transformer_exists(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "UTILITY", "SERVICE", "TRANS", "T1", 13800, "VCBB", "NO"])
+        transformer_sheet = workbook.create_sheet("XFMR")
+        for _ in range(5):
+            transformer_sheet.append([None] * 9)
+        transformer_sheet.append(
+            [1, "TRANS T1", 13800, 480, 2500, 7.3, None, "DELTA - WYE GND", None]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            records, _ = build_records(path, infinite_bus=True)
+
+        self.assertEqual(len(records["2-Winding Transformer"]), 1)
+        utility = dict(zip(SECTION_FIELDS["Utility"], records["Utility"][0]))
+        self.assertEqual(utility["SC Contribution 3P"], "999999.9")
+        self.assertEqual(utility["ConnectedComponent1"], "UTILITY SERVICE:1")
+
+    def test_requires_service_amp_rating_for_assumed_transformer(self) -> None:
+        workbook = Workbook()
+        cable_sheet = workbook.active
+        cable_sheet.title = "FIELD CABLEOCP"
+        for _ in range(5):
+            cable_sheet.append([None] * 32)
+        cable_sheet.append([1, "UTILITY", "SERVICE", "SWBD", "MAIN PANEL", 480, "VCBB", "NO"])
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "survey.xlsx"
+            workbook.save(path)
+            with self.assertRaisesRegex(ValueError, "no service OCP amp rating"):
+                build_records(path, infinite_bus=True)
+
     def test_logs_field_engineer_question_for_load_without_source(self) -> None:
         workbook = Workbook()
         cable_sheet = workbook.active

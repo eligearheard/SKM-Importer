@@ -42,11 +42,37 @@ _CIRCULAR_MILS_BY_AWG = {
     "3/0": 167800,
     "4/0": 211600,
 }
+_ASSUMED_TRANSFORMER_SIZES_KVA = tuple(
+    Decimal(value)
+    for value in (
+        "5", "7.5", "15", "25", "30", "37.5", "45", "50", "75", "100",
+        "112.5", "150", "167", "225", "300", "500", "750", "1000",
+        "1500", "2000", "2500", "3000", "5000",
+    )
+)
+_DISTRIBUTION_TRANSFORMER_X_OVER_R = "3.1562"
+_INFINITE_BUS_UTILITY_FIELDS = {
+    "Init Voltage": "1.000",
+    "Init VoltageAngle": "0.00",
+    "SC Contribution Unit": "1",
+    "SC Contribution 3P": "999999.9",
+    "SC Contribution SLG": "333333.3",
+    "SC Contribution Type": "0",
+    "X/R 3P": "9999.000",
+    "X/R SLG": "9999.000",
+    "Rated MVA": "100.00",
+    "Rated Voltage": "0",
+    "RPos PU": "0.000000",
+    "XPos PU": "0.000100",
+    "RZero PU": "0.000000",
+    "XZero PU": "0.000100",
+}
 
 
 def build_records(
     workbook_path: str | Path,
     logger: logging.Logger | None = None,
+    infinite_bus: bool = False,
 ) -> tuple[dict[str, list[tuple[str, ...]]], tuple[str, ...]]:
     path = Path(workbook_path)
     log = logger or logging.getLogger(__name__)
@@ -74,6 +100,8 @@ def build_records(
         log.info("Converting bus duct survey rows")
         bus_duct_data = _bus_ducts(workbook, buses, warnings, log)
         utilities: dict[str, tuple[str, str]] = {}
+        utility_service_rows: dict[str, list[tuple[str, str, bool, str]]] = defaultdict(list)
+        main_ocp_by_bus: dict[str, list[str]] = defaultdict(list)
         cable_names: set[str] = set()
         device_names: set[str] = set()
         cable_indexes: dict[str, int] = {}
@@ -261,6 +289,7 @@ def build_records(
                 if source_ref is None:
                     _warn(warnings, f"{row_context}: main protective device has an unresolved source endpoint.", log)
                     continue
+                main_ocp_by_bus[source_ref].append(_text(_cell(values, 22)))
                 if source_transformer_side is not None:
                     voltage = source_transformer_side[1]
                 incoming_cable_name = incoming_cables.get(source_ref)
@@ -401,8 +430,17 @@ def build_records(
                         f"{row_context}: {bus_name} has conflicting nominal voltages; kept {bus['SystemNominalVoltage']}.",
                         log,
                     )
-                if component_type == "UTILITY":
+                if component_type.upper() == "UTILITY":
                     utilities[bus_name] = (f"UTILITY-{label}", voltage)
+                    if source_type.upper() == "UTILITY":
+                        utility_service_rows[bus_name].append(
+                            (
+                                load_ref,
+                                voltage,
+                                load_type.upper() == "TRANS",
+                                _text(_cell(values, 22)),
+                            )
+                        )
 
             if not has_protection and not _has_cable_information(values):
                 direct_connections.append((source_ref, load_ref, row_context))
@@ -528,6 +566,22 @@ def build_records(
             elif not circular_mils and not is_busway_cable:
                 _warn(warnings, f"{row_context}: {cable_name} has an unsupported cable size; circular mils were left blank.", log)
 
+        utility_source_buses = {bus_name: bus_name for bus_name in utilities}
+        utility_source_voltages = {
+            bus_name: voltage for bus_name, (_, voltage) in utilities.items()
+        }
+        if infinite_bus:
+            _append_assumed_utility_transformers(
+                records,
+                buses,
+                utilities,
+                utility_service_rows,
+                main_ocp_by_bus,
+                utility_source_buses,
+                utility_source_voltages,
+                logger=log,
+            )
+
         _append_bus_riser_segments(
             records,
             buses,
@@ -542,17 +596,20 @@ def build_records(
             _append_record(records, "Bus", bus, logger=log, context="FIELD CABLEOCP bus aggregation")
         _append_auto_transfer_switches(records, ats_groups, warnings, logger=log)
         for bus_name, (utility_name, voltage) in utilities.items():
+            utility_values = {
+                "ComponentName": utility_name,
+                "ComponentType": "70",
+                "ConnectedComponent1": f"{utility_source_buses[bus_name]}:1",
+                "SystemNominalVoltage": utility_source_voltages[bus_name] or voltage,
+            }
+            if infinite_bus:
+                utility_values.update(_INFINITE_BUS_UTILITY_FIELDS)
             _append_record(
                 records,
                 "Utility",
-                {
-                    "ComponentName": utility_name,
-                    "ComponentType": "70",
-                    "ConnectedComponent1": f"{bus_name}:1",
-                    "SystemNominalVoltage": voltage,
-                },
+                utility_values,
                 logger=log,
-                context="UTILITY endpoint aggregation",
+                context="infinite-bus utility aggregation" if infinite_bus else "UTILITY endpoint aggregation",
             )
         _merge_direct_connections(records, direct_connections, warnings, log)
 
@@ -561,6 +618,178 @@ def build_records(
         return dict(records), tuple(warnings)
     finally:
         workbook.close()
+
+
+def _append_assumed_utility_transformers(
+    records: dict[str, list[tuple[str, ...]]],
+    buses: dict[str, dict[str, str]],
+    utilities: dict[str, tuple[str, str]],
+    service_rows: dict[str, list[tuple[str, str, bool, str]]],
+    main_ocp_by_bus: dict[str, list[str]],
+    utility_source_buses: dict[str, str],
+    utility_source_voltages: dict[str, str],
+    logger: logging.Logger,
+) -> None:
+    transformer_fields = SECTION_FIELDS["2-Winding Transformer"]
+    existing_transformer_names = {
+        dict(zip(transformer_fields, row))["ComponentName"]
+        for row in records.get("2-Winding Transformer", [])
+    }
+
+    for utility_bus, (utility_name, _) in utilities.items():
+        service = service_rows.get(utility_bus, [])
+        if not service:
+            continue
+        if any(row[2] for row in service):
+            logger.info(
+                "%s: using the surveyed service transformer; no assumed "
+                "transformer was added.",
+                utility_name,
+            )
+            continue
+
+        service_refs = {row[0] for row in service}
+        voltage_values = {row[1] for row in service if row[1]}
+        if len(voltage_values) != 1:
+            raise ValueError(
+                f"{utility_name}: infinite-bus mode needs one consistent service voltage."
+            )
+        secondary_voltage = next(iter(voltage_values))
+        amps = {
+            row[3]
+            for row in service
+            if row[3]
+        }
+        for service_ref in service_refs:
+            amps.update(
+                rating
+                for rating in main_ocp_by_bus.get(service_ref, [])
+                if rating
+            )
+        if len(amps) != 1:
+            reason = (
+                "no service OCP amp rating was found"
+                if not amps
+                else "more than one service OCP amp rating was found"
+            )
+            raise ValueError(
+                f"{utility_name}: {reason}; the assumed utility transformer "
+                "cannot be calculated."
+            )
+
+        transformer_values = _assumed_transformer_values(
+            next(iter(amps)),
+            secondary_voltage,
+        )
+        if transformer_values is None:
+            raise ValueError(
+                f"{utility_name}: the OCP/feeder size and service voltage are "
+                "invalid or exceed the calculator's 5,000 kVA maximum."
+            )
+        nominal_kva, impedance, resistance, reactance = transformer_values
+
+        existing_bus_names = {bus["ComponentName"] for bus in buses.values()}
+        existing_bus_names.update(existing_transformer_names)
+        primary_bus = _unique_component_name(
+            f"{utility_bus} PRIMARY BUS",
+            existing_bus_names,
+        )
+        transformer_name = _unique_component_name(
+            f"TRANS {utility_name}",
+            existing_transformer_names,
+        )
+        primary_voltage = secondary_voltage
+        utility_source_buses[utility_bus] = primary_bus
+        utility_source_voltages[utility_bus] = primary_voltage
+        buses[primary_bus] = {
+            "ComponentName": primary_bus,
+            "ComponentType": "10",
+            "SystemNominalVoltage": primary_voltage,
+        }
+        _append_record(
+            records,
+            "2-Winding Transformer",
+            {
+                "ComponentName": transformer_name,
+                "ComponentType": "30",
+                "ConnectedComponent1": f"{primary_bus}:1",
+                "ConnectedComponent2": f"{utility_bus}:1",
+                "SystemNominalVoltage": primary_voltage,
+                "SystemNominalVoltageSecondary": secondary_voltage,
+                "Nominal kVA": nominal_kva,
+                "FullLoad kVA": _rpt_real(Decimal(nominal_kva) * Decimal("1.25")),
+                "Pri Connection": "0",
+                "Pri RatedVoltage": primary_voltage,
+                "Sec Connection": "2",
+                "Sec RatedVoltage": secondary_voltage,
+                "Rpos": resistance,
+                "Rzero": resistance,
+                "Xpos": reactance,
+                "Xzero": reactance,
+            },
+            logger=logger,
+            context="assumed utility transformer",
+        )
+        existing_transformer_names.add(transformer_name)
+        logger.info(
+            "%s: added infinite-bus service transformer %s; OCP/feeder=%s A, "
+            "secondary voltage=%s V, nominal=%s kVA, assumed impedance=%s%%, "
+            "Distribution X/R=%s.",
+            utility_name,
+            transformer_name,
+            next(iter(amps)),
+            secondary_voltage,
+            nominal_kva,
+            impedance,
+            _DISTRIBUTION_TRANSFORMER_X_OVER_R,
+        )
+
+
+def _assumed_transformer_values(
+    amps_text: str,
+    voltage_text: str,
+) -> tuple[str, str, str, str] | None:
+    amps = _decimal_value(amps_text)
+    voltage = _decimal_value(voltage_text)
+    if amps is None or voltage is None or amps <= 0 or voltage <= 0:
+        return None
+
+    required_kva = (
+        amps * voltage * Decimal("0.8") * Decimal(3).sqrt() / Decimal(1000)
+    )
+    nominal_kva = next(
+        (size for size in _ASSUMED_TRANSFORMER_SIZES_KVA if size >= required_kva),
+        None,
+    )
+    if nominal_kva is None:
+        return None
+
+    if nominal_kva <= Decimal("75"):
+        impedance = Decimal("2.7")
+    elif nominal_kva <= Decimal("300"):
+        impedance = Decimal("3.1")
+    elif nominal_kva <= Decimal("500"):
+        impedance = Decimal("4.35")
+    elif nominal_kva < Decimal("5000"):
+        impedance = Decimal("5.75")
+    else:
+        impedance = Decimal("6")
+
+    resistance, reactance = _impedance_components(
+        str(impedance),
+        _DISTRIBUTION_TRANSFORMER_X_OVER_R,
+    )
+    return _rpt_real(nominal_kva), _rpt_real(impedance), resistance, reactance
+
+
+def _unique_component_name(base_name: str, existing_names: set[str]) -> str:
+    existing = {name.casefold() for name in existing_names}
+    if base_name.casefold() not in existing:
+        return base_name
+    suffix = 2
+    while f"{base_name} {suffix}".casefold() in existing:
+        suffix += 1
+    return f"{base_name} {suffix}"
 
 
 def _transformers(

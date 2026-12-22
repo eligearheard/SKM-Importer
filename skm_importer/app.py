@@ -24,6 +24,7 @@ class ImporterApp:
 
         self.workbook_path = tk.StringVar()
         self.output_path = tk.StringVar()
+        self.use_infinite_bus = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="Ready")
         self.update_interval_minutes = load_update_interval()
         self.update_interval = tk.StringVar(value=str(self.update_interval_minutes))
@@ -60,6 +61,11 @@ class ImporterApp:
         inputs.pack(fill="x")
         self._file_row(inputs, 0, "Spreadsheet", self.workbook_path, self._choose_workbook)
         self._file_row(inputs, 1, "Output SKM report", self.output_path, self._choose_output)
+        ttk.Checkbutton(
+            inputs,
+            text="Use infinite-bus utility and add an assumed service transformer when needed",
+            variable=self.use_infinite_bus,
+        ).grid(row=2, column=1, sticky="w", pady=(8, 0))
 
         actions = ttk.Frame(page)
         actions.pack(fill="x", pady=(14, 12))
@@ -179,6 +185,7 @@ class ImporterApp:
     def _start_generation(self) -> None:
         workbook_path = self.workbook_path.get().strip()
         output_path = self.output_path.get().strip()
+        infinite_bus = self.use_infinite_bus.get()
         if not workbook_path or not output_path:
             messagebox.showwarning("Select files", "Choose a spreadsheet and an output SKM report path first.")
             return
@@ -189,17 +196,23 @@ class ImporterApp:
         self.analyze_button.configure(state="disabled")
         worker = threading.Thread(
             target=self._generate_worker,
-            args=(workbook_path, output_path),
+            args=(workbook_path, output_path, infinite_bus),
             daemon=True,
         )
         worker.start()
 
-    def _generate_worker(self, workbook_path: str, output_path: str) -> None:
+    def _generate_worker(
+        self,
+        workbook_path: str,
+        output_path: str,
+        infinite_bus: bool,
+    ) -> None:
         try:
             workbook, report = generate_import_report(
                 workbook_path,
                 output_path,
                 progress=lambda percent, message: self.events.put(("progress", (percent, message))),
+                infinite_bus=infinite_bus,
             )
             self.events.put(("result", (workbook, report)))
         except Exception as error:

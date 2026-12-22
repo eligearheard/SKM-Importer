@@ -16,6 +16,7 @@ def generate_import_report(
     workbook_path: str | Path,
     output_path: str | Path,
     progress: ProgressCallback | None = None,
+    infinite_bus: bool = False,
 ) -> tuple[WorkbookSummary, ReportSummary]:
     output = Path(output_path)
     log_path = output.with_suffix(".log")
@@ -30,6 +31,7 @@ def generate_import_report(
     logger.info("SKM Importer generation started")
     logger.info("Input workbook: %s", workbook_path)
     logger.info("Output report: %s", output)
+    logger.info("Infinite-bus utility option: %s", "enabled" if infinite_bus else "disabled")
     logger.info("Detailed generation log: %s", log_path)
 
     def workbook_progress(percent: int, message: str) -> None:
@@ -59,7 +61,11 @@ def generate_import_report(
         if progress:
             progress(65, "Mapped survey values to SKM components")
         logger.info("Starting workbook-to-SKM record conversion")
-        records, warnings = build_records(workbook_path, logger=logger)
+        records, warnings = build_records(
+            workbook_path,
+            logger=logger,
+            infinite_bus=infinite_bus,
+        )
         logger.info("Record conversion returned section counts: %s", {name: len(rows) for name, rows in records.items()})
         logger.info("Writing generated SKM report")
         write_default_report(output, records)

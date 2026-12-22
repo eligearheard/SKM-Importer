@@ -201,6 +201,8 @@ class UpdateCheckTests(unittest.TestCase):
 
             script_path = helper_dir / "skm-importer-update-123.ps1"
             script = script_path.read_text(encoding="utf-8")
+            self.assertTrue(script.startswith("param("))
+            self.assertEqual(script.count("param("), 1)
             self.assertIn("Get-CimInstance -ClassName Win32_Process", script)
             self.assertIn("$_.ExecutablePath -ieq $TargetPath", script)
             self.assertLess(script.index("$runningProcesses ="), script.index("Move-Item -LiteralPath $TargetPath"))
