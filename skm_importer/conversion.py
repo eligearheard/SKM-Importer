@@ -252,7 +252,8 @@ def build_records(
             if has_protection and settings_values:
                 _warn(
                     warnings,
-                    f"{row_context}: breaker settings {settings_values} were not imported; SKM settings remain blank for manual verification.",
+                    f"{row_context}: breaker settings {settings_values} were not imported; "
+                    "SKM settings remain blank for manual verification.",
                     log,
                 )
             is_main_protection = has_protection and (
@@ -395,6 +396,7 @@ def build_records(
                         "Manufacturer": protection_values[0],
                         "Type": model,
                         "Frame/Model": model,
+                        "Frame/Rating": _rpt_real(protection_values[3]),
                         "FrameVoltage": _rpt_real(voltage),
                         "InterruptingRating": _rpt_real(protection_values[2]),
                         "Sensor/Trip": _rpt_real(protection_values[3]),
@@ -559,6 +561,7 @@ def build_records(
                         "Manufacturer": protection_values[0],
                         "Type": model,
                         "Frame/Model": model,
+                        "Frame/Rating": _rpt_real(protection_values[3]),
                         "FrameVoltage": _rpt_real(voltage),
                         "InterruptingRating": _rpt_real(protection_values[2]),
                         "Sensor/Trip": _rpt_real(protection_values[3]),
