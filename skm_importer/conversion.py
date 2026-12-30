@@ -332,6 +332,7 @@ def build_records(
                             "ConnectedComponent1": direct_source_ref,
                             "ConnectedComponent2": source_ref,
                             "SystemNominalVoltage": voltage,
+                            "Length": "0.1",
                             "InsulationType": "",
                             "KeyInLibrary": "0",
                         },
@@ -343,9 +344,9 @@ def build_records(
                     _warn(
                         warnings,
                         f"{row_context}: no cable data was supplied for the "
-                        f"incoming feeder {incoming_cable_name}; cable size and "
-                        "length remain blank. Verify feeder electrical data "
-                        "before study.",
+                        f"incoming feeder {incoming_cable_name}; cable size remains "
+                        "blank and a 0.1 ft placeholder length was used. Verify "
+                        "feeder electrical data before study.",
                         log,
                     )
 
@@ -523,15 +524,14 @@ def build_records(
                     continue
             cable_names.add(cable_name)
             circular_mils = _circular_mils(_cell(values, 10))
-            conductor_count = _conductor_count(_cell(values, 9))
-            if not conductor_count:
+            conduit_quantity = _quantity_per_phase(_cell(values, 9))
+            if not conduit_quantity:
                 _warn(
                     warnings,
-                    f"{row_context}: conductor count {_text(_cell(values, 9)) or '<blank>'} "
-                    "is missing or not an integer from 1 to 6; SKM conductor count was set to 0.",
+                    f"{row_context}: conduit quantity {_text(_cell(values, 9)) or '<blank>'} "
+                    "is missing or invalid; QtyPerPhase was left blank.",
                     log,
                 )
-                conductor_count = "0"
 
             model = _text(_cell(values, 20))
             device_name = _device_name(load_type, load_label, model)
@@ -585,6 +585,7 @@ def build_records(
                 ),
                 "SystemNominalVoltage": voltage,
                 "CableSize": _text(_cell(values, 10)),
+                "QtyPerPhase": conduit_quantity,
                 "Length": _text(_cell(values, 11)),
                 "ConductorType": _conductor_type(_cell(values, 12)),
                 "InsulationClass": _text(_cell(values, 13)),
@@ -595,7 +596,6 @@ def build_records(
                 "Installation": "Conduit",
                 "VoltageRating": "600",
                 "CircularMils": circular_mils,
-                "#/Conductors": conductor_count,
             }
             is_busway_cable = False
             if (
@@ -1530,12 +1530,11 @@ def _conductor_type(value: object) -> str:
     return {"CU": "Copper", "AL": "Aluminum"}.get(_text(value).upper(), _text(value))
 
 
-def _conductor_count(value: object) -> str:
-    count_value = _decimal_value(value)
-    if count_value is None or count_value != count_value.to_integral_value():
+def _quantity_per_phase(value: object) -> str:
+    quantity = _decimal_value(value)
+    if quantity is None or quantity != quantity.to_integral_value() or quantity <= 0:
         return ""
-    count = int(count_value)
-    return str(count - 1) if 1 <= count <= 6 else ""
+    return str(int(quantity))
 
 
 def _circular_mils(value: object) -> str:

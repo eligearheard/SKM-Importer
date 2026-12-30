@@ -523,7 +523,7 @@ class WorkbookConversionTests(unittest.TestCase):
             f"{breaker['ComponentName']}:1",
         )
         self.assertEqual(cables["FEED SWBD SSM-930B"]["CableSize"], "")
-        self.assertEqual(cables["FEED SWBD SSM-930B"]["Length"], "")
+        self.assertEqual(cables["FEED SWBD SSM-930B"]["Length"], "0.1")
         self.assertEqual(cables["FEED SWBD SSM-930B"]["KeyInLibrary"], "0")
         self.assertEqual(
             breaker["ConnectedComponent1"],
@@ -535,7 +535,7 @@ class WorkbookConversionTests(unittest.TestCase):
             "SWBD SSM-930B:1",
         )
         self.assertTrue(
-            any("cable size and length remain blank" in warning for warning in warnings)
+            any("0.1 ft placeholder length was used" in warning for warning in warnings)
         )
 
     def test_does_not_treat_blank_load_type_with_label_as_main_breaker(self) -> None:
@@ -602,7 +602,7 @@ class WorkbookConversionTests(unittest.TestCase):
         self.assertIn("ATS FIRE PUMP", warnings[0])
         self.assertIn("N terminal(s) are missing", warnings[0])
 
-    def test_uses_skm_unspecified_value_for_missing_or_unsupported_conductor_count(self) -> None:
+    def test_maps_conduit_quantity_to_qty_per_phase(self) -> None:
         workbook = Workbook()
         cable_sheet = workbook.active
         cable_sheet.title = "FIELD CABLEOCP"
@@ -620,9 +620,10 @@ class WorkbookConversionTests(unittest.TestCase):
         cable_records = [
             dict(zip(SECTION_FIELDS["Cable"], record)) for record in records["Cable"]
         ]
-        self.assertEqual([record["#/Conductors"] for record in cable_records], ["0", "0", "0"])
-        self.assertEqual(len(warnings), 3)
-        self.assertTrue(all("SKM conductor count was set to 0" in warning for warning in warnings))
+        self.assertEqual([record["QtyPerPhase"] for record in cable_records], ["", "10", ""])
+        self.assertTrue(all(record["#/Conductors"] == "" for record in cable_records))
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(all("QtyPerPhase was left blank" in warning for warning in warnings))
 
     def test_uses_generic_skm_type_for_unrecognized_circuit_breaker(self) -> None:
         workbook = Workbook()
